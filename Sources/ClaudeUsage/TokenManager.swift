@@ -3,6 +3,7 @@ import Foundation
 enum TokenError: LocalizedError {
     case noRefreshToken
     case refreshRejected(Int)
+    case refreshUnavailable(Int)
     case badResponse
 
     var errorDescription: String? {
@@ -11,6 +12,8 @@ enum TokenError: LocalizedError {
             return "No refresh token in Keychain — open Claude Code once to log in."
         case .refreshRejected(let code):
             return "Login expired and auto-refresh was rejected (HTTP \(code)) — open Claude Code once to log in again."
+        case .refreshUnavailable(let code):
+            return "Couldn't renew the login right now (HTTP \(code)). Retrying in a few minutes."
         case .badResponse:
             return "Token refresh returned an unexpected response."
         }
@@ -56,6 +59,16 @@ final class TokenManager {
         return try await task.value
     }
 
+    /// Only a 4xx says the refresh token itself is no good. A rate limit or a
+    /// server error passes on its own, so it must not tell the user to log in.
+    nonisolated static func refreshError(status: Int, retryAfter: String?) -> Error {
+        switch status {
+        case 429: return UsageAPIError.rateLimited(retryAfter: UsageAPIClient.retryAfter(retryAfter))
+        case 400..<500 where status != 408: return TokenError.refreshRejected(status)
+        default: return TokenError.refreshUnavailable(status)
+        }
+    }
+
     private func performRefresh(force: Bool) async throws -> String {
         // Re-read first: Claude Code may have refreshed since our caller read.
         var credentials = try KeychainToken.read()
@@ -75,10 +88,11 @@ final class TokenManager {
         ])
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
         guard status == 200 else {
-            NSLog("TokenManager: refresh rejected (HTTP \(status))")
-            throw TokenError.refreshRejected(status)
+            NSLog("TokenManager: refresh failed (HTTP \(status))")
+            throw Self.refreshError(status: status, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"))
         }
 
         struct TokenResponse: Decodable {

@@ -84,7 +84,7 @@ final class Poller {
             }
             lastError = error.localizedDescription
         } catch let error as TokenError {
-            degrade(to: .authNeeded)
+            if case .refreshUnavailable = error { degrade(to: .error) } else { degrade(to: .authNeeded) }
             lastError = error.localizedDescription
         } catch {
             degrade(to: .error)
